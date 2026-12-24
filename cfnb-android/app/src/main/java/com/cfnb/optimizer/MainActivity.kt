@@ -52,6 +52,9 @@ class MainActivity : Activity() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var scanJob: Job? = null
     private lateinit var sourceInput: EditText
+    private lateinit var countryInput: EditText
+    private lateinit var limitInput: EditText
+    private lateinit var concurrencyInput: EditText
     private lateinit var output: TextView
     private lateinit var startButton: Button
     private lateinit var stopButton: Button
@@ -98,6 +101,27 @@ class MainActivity : Activity() {
         root.addView(sourceInput, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ))
+        countryInput = EditText(this).apply {
+            hint = "国家筛选：留空=全球，例如 HK,JP,US,SG"
+            setSingleLine(true)
+            textSize = 13f
+            setText(getSharedPreferences("cfnb", MODE_PRIVATE).getString("countries", "") ?: "")
+        }
+        root.addView(countryInput)
+        val settingsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        limitInput = EditText(this).apply {
+            hint = "候选数 1-500"
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setText(getSharedPreferences("cfnb", MODE_PRIVATE).getInt("limit", 250).toString())
+        }
+        concurrencyInput = EditText(this).apply {
+            hint = "并发 1-48"
+            inputType = android.text.InputType.TYPE_CLASS_NUMBER
+            setText(getSharedPreferences("cfnb", MODE_PRIVATE).getInt("concurrency", 16).toString())
+        }
+        settingsRow.addView(limitInput, LinearLayout.LayoutParams(0, -2, 1f))
+        settingsRow.addView(concurrencyInput, LinearLayout.LayoutParams(0, -2, 1f))
+        root.addView(settingsRow)
         val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         startButton = Button(this).apply {
             text = "开始优选"
@@ -147,17 +171,30 @@ class MainActivity : Activity() {
         stopButton.isEnabled = true
         show("正在获取节点并开始测速，请稍候……")
         val input = sourceInput.text.toString()
+        val countries = countryInput.text.toString().uppercase(Locale.ROOT)
+            .split(Regex("[,，\\s]+")).filter { it.isNotBlank() }.toSet()
+        val limit = limitInput.text.toString().toIntOrNull()?.coerceIn(1, 500) ?: 250
+        val concurrency = concurrencyInput.text.toString().toIntOrNull()?.coerceIn(1, 48) ?: 16
+        getSharedPreferences("cfnb", MODE_PRIVATE).edit()
+            .putString("countries", countryInput.text.toString())
+            .putInt("limit", limit).putInt("concurrency", concurrency).apply()
         scanJob = scope.launch {
             try {
                 val nodes = withContext(Dispatchers.IO) { loadNodes(input) }
                     .distinctBy { it.host + ":" + it.port }
-                    .take(250)
+                    .let { list -> if (countries.isEmpty()) list else list.filter { it.country in countries } }
+                    .take(limit)
                 if (nodes.isEmpty()) {
                     show("没有解析到有效节点。请检查数据源或输入格式。")
                     return@launch
                 }
                 show("共获取 " + nodes.size + " 个节点，正在进行 TCP / HTTP / 带宽测试……")
-                val results = withContext(Dispatchers.IO) { testNodes(nodes) }.sortedBy { score(it) }
+                if (nodes.isEmpty()) {
+                    show("筛选后没有节点。请检查国家代码，或清空国家筛选以测试全球节点。")
+                    return@launch
+                }
+                show("筛选后共 " + nodes.size + " 个节点，并发 " + concurrency + "，正在测试……")
+                val results = withContext(Dispatchers.IO) { testNodes(nodes, concurrency) }.sortedBy { score(it) }
                 lastExport = results.joinToString("\n") { it.node.key }
                 val report = buildString {
                     appendLine("测速完成：有效节点 " + results.size + "/" + nodes.size)
@@ -268,8 +305,8 @@ class MainActivity : Activity() {
         }
     }
 
-    private suspend fun testNodes(nodes: List<IpNode>): List<TestResult> = coroutineScope {
-        val gate = Semaphore(24)
+    private suspend fun testNodes(nodes: List<IpNode>, concurrency: Int): List<TestResult> = coroutineScope {
+        val gate = Semaphore(concurrency.coerceIn(1, 48))
         nodes.map { node ->
             async(Dispatchers.IO) {
                 gate.withPermit {
@@ -323,8 +360,14 @@ class MainActivity : Activity() {
                 writer.write(("GET /cdn-cgi/trace HTTP/1.1\r\nHost: cloudflare-ech.com\r\n" +
                     "User-Agent: CFNB-Android/1.0\r\nConnection: close\r\n\r\n").toByteArray())
                 writer.flush()
-                val status = BufferedInputStream(socket.getInputStream()).readLineAscii()
-                if (!status.contains("200")) return -1L
+                val input = BufferedInputStream(socket.getInputStream())
+                val status = input.readLineAscii()
+                if (!Regex("""^HTTP/\\d(?:\\.\\d)? 200(?: |$)""").containsMatchIn(status)) return -1L
+                var line = input.readLineAscii()
+                while (line.isNotEmpty()) line = input.readLineAscii()
+                val body = ByteArray(8192)
+                val count = input.read(body)
+                if (count <= 0 || !String(body, 0, count, Charsets.US_ASCII).contains("colo=")) return -1L
             }
             (System.nanoTime() - start) / 1_000_000
         } catch (_: Exception) { -1L }
@@ -340,8 +383,10 @@ class MainActivity : Activity() {
                     "User-Agent: CFNB-Android/1.0\r\nAccept: */*\r\nConnection: close\r\n\r\n").toByteArray())
                 writer.flush()
                 val input = BufferedInputStream(socket.getInputStream())
-                var line: String
-                do { line = input.readLineAscii() } while (line.isNotEmpty())
+                val status = input.readLineAscii()
+                if (!Regex("""^HTTP/\\d(?:\\.\\d)? 200(?: |$)""").containsMatchIn(status)) return 0.0
+                var line = input.readLineAscii()
+                while (line.isNotEmpty()) line = input.readLineAscii()
                 val buffer = ByteArray(8192)
                 val deadline = System.nanoTime() + 5_000_000_000L
                 while (received < 262144 && System.nanoTime() < deadline) {
