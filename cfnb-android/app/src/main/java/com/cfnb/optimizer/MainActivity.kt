@@ -1,0 +1,400 @@
+package com.cfnb.optimizer
+
+import android.app.Activity
+import android.content.Intent
+import android.graphics.Typeface
+import android.os.Bundle
+import android.view.Gravity
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.URL
+import java.util.Locale
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
+import kotlin.math.max
+
+private data class IpNode(val host: String, val port: Int, val country: String) {
+    val key: String get() = host + ":" + port + "#" + country
+}
+private data class TestResult(
+    val node: IpNode,
+    val tcpMs: Long,
+    val httpMs: Long,
+    val jitterMs: Long,
+    val speedMbps: Double
+)
+
+class MainActivity : Activity() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private var scanJob: Job? = null
+    private lateinit var sourceInput: EditText
+    private lateinit var output: TextView
+    private lateinit var startButton: Button
+    private lateinit var stopButton: Button
+    private var lastExport = ""
+    private val defaultSources = listOf(
+        "https://zip.cm.edu.kg/all.txt",
+        "https://countrymerge.pages.dev/all.txt"
+    ).joinToString("\n")
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        buildScreen()
+        show("准备就绪。可测速内置数据源，也可以粘贴 IP:端口#国家代码。")
+    }
+
+    private fun buildScreen() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(18, 18, 18, 12)
+            setBackgroundColor(0xFFF5F7FA.toInt())
+        }
+        root.addView(TextView(this).apply {
+            text = "Cloudflare IP 优选器"
+            textSize = 22f
+            setTextColor(0xFF152238.toInt())
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        root.addView(TextView(this).apply {
+            text = "全球节点采集 · TCP / HTTP 延迟 · 抖动 · 下载速度"
+            textSize = 12f
+            setTextColor(0xFF637083.toInt())
+            setPadding(0, 5, 0, 12)
+        })
+        sourceInput = EditText(this).apply {
+            setText(defaultSources)
+            hint = "输入数据源 URL 或 IP:端口#国家代码，每行一条"
+            textSize = 13f
+            minLines = 4
+            maxLines = 7
+            gravity = Gravity.TOP
+            setPadding(12, 10, 12, 10)
+            setBackgroundColor(0xFFFFFFFF.toInt())
+        }
+        root.addView(sourceInput, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ))
+        val buttons = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        startButton = Button(this).apply {
+            text = "开始优选"
+            setOnClickListener { startScan() }
+        }
+        stopButton = Button(this).apply {
+            text = "停止"
+            isEnabled = false
+            setOnClickListener { scanJob?.cancel(); show("已请求停止测速。") }
+        }
+        val historyButton = Button(this).apply {
+            text = "历史"
+            setOnClickListener {
+                show(getSharedPreferences("cfnb", MODE_PRIVATE)
+                    .getString("history", "暂无历史记录") ?: "暂无历史记录")
+            }
+        }
+        val exportButton = Button(this).apply {
+            text = "导出 TXT"
+            setOnClickListener { exportResults() }
+        }
+        buttons.addView(startButton, LinearLayout.LayoutParams(0, -2, 1f))
+        buttons.addView(stopButton, LinearLayout.LayoutParams(0, -2, 1f))
+        buttons.addView(historyButton, LinearLayout.LayoutParams(0, -2, 1f))
+        buttons.addView(exportButton, LinearLayout.LayoutParams(0, -2, 1f))
+        root.addView(buttons)
+        val scroll = ScrollView(this)
+        output = TextView(this).apply {
+            textSize = 13f
+            setTextColor(0xFF1F2937.toInt())
+            setPadding(12, 12, 12, 24)
+            setBackgroundColor(0xFFFFFFFF.toInt())
+            typeface = Typeface.MONOSPACE
+        }
+        scroll.addView(output)
+        root.addView(scroll, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
+        ).apply { topMargin = 8 })
+        setContentView(root)
+    }
+
+    private fun show(text: String) { output.text = text }
+
+    private fun startScan() {
+        if (scanJob?.isActive == true) return
+        startButton.isEnabled = false
+        stopButton.isEnabled = true
+        show("正在获取节点并开始测速，请稍候……")
+        val input = sourceInput.text.toString()
+        scanJob = scope.launch {
+            try {
+                val nodes = withContext(Dispatchers.IO) { loadNodes(input) }
+                    .distinctBy { it.host + ":" + it.port }
+                    .take(250)
+                if (nodes.isEmpty()) {
+                    show("没有解析到有效节点。请检查数据源或输入格式。")
+                    return@launch
+                }
+                show("共获取 " + nodes.size + " 个节点，正在进行 TCP / HTTP / 带宽测试……")
+                val results = withContext(Dispatchers.IO) { testNodes(nodes) }.sortedBy { score(it) }
+                lastExport = results.joinToString("\n") { it.node.key }
+                val report = buildString {
+                    appendLine("测速完成：有效节点 " + results.size + "/" + nodes.size)
+                    appendLine("排序依据：TCP 延迟、HTTP 延迟、抖动和下载速度")
+                    appendLine("格式：IP:端口#国家代码")
+                    appendLine()
+                    results.take(100).forEachIndexed { index, r ->
+                        appendLine(String.format(
+                            Locale.US,
+                            "%3d. %-42s TCP %4d ms | HTTP %4d ms | 抖动 %3d ms | %.2f Mbps",
+                            index + 1, r.node.key, r.tcpMs, r.httpMs, r.jitterMs, r.speedMbps
+                        ))
+                    }
+                }
+                getSharedPreferences("cfnb", MODE_PRIVATE).edit()
+                    .putString("history", report.take(12000)).apply()
+                show(report)
+            } catch (e: CancellationException) {
+                show("测速已停止。")
+                throw e
+            } catch (e: Exception) {
+                show("测速失败：" + (e.message ?: e.javaClass.simpleName))
+            } finally {
+                startButton.isEnabled = true
+                stopButton.isEnabled = false
+            }
+        }
+    }
+
+    private fun score(r: TestResult): Double {
+        val http = if (r.httpMs > 0) r.httpMs.toDouble() else 3000.0
+        return r.tcpMs * 0.45 + http * 0.35 + r.jitterMs * 0.15 -
+            r.speedMbps.coerceAtMost(100.0) * 0.05
+    }
+
+    private fun loadNodes(input: String): List<IpNode> {
+        val all = mutableListOf<IpNode>()
+        val lines = input.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val urls = lines.filter { it.startsWith("https://") || it.startsWith("http://") }
+        val pasted = lines.filterNot { it.startsWith("https://") || it.startsWith("http://") }
+        pasted.forEach { all += parseText(it) }
+        urls.forEach { address ->
+            try {
+                val conn = URL(address).openConnection() as HttpURLConnection
+                conn.connectTimeout = 5000
+                conn.readTimeout = 7000
+                conn.setRequestProperty("User-Agent", "CFNB-Android/1.0")
+                conn.inputStream.bufferedReader().use { all += parseDocument(it.readText()) }
+                conn.disconnect()
+            } catch (_: Exception) { }
+        }
+        return all.distinctBy { it.host + ":" + it.port }
+    }
+
+    private fun parseDocument(raw: String): List<IpNode> {
+        val trimmed = raw.trim()
+        if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+            try {
+                val result = mutableListOf<IpNode>()
+                fun walk(value: Any?) {
+                    when (value) {
+                        is JSONArray -> for (i in 0 until value.length()) walk(value.opt(i))
+                        is JSONObject -> {
+                            val ip = value.optString("ip", value.optString("host", ""))
+                            val port = value.optInt("port", 0)
+                            val country = value.optString("country", value.optString("cc", ""))
+                            if (ip.isNotBlank() && port in 1..65535) {
+                                result += IpNode(ip, port, normalizeCountry(country))
+                            }
+                            listOf("nodes", "data", "result", "list").forEach { key ->
+                                if (value.has(key)) walk(value.opt(key))
+                            }
+                        }
+                        is String -> result += parseText(value)
+                    }
+                }
+                val json: Any = if (trimmed.startsWith("[")) JSONArray(trimmed) else JSONObject(trimmed)
+                walk(json)
+                if (result.isNotEmpty()) return result
+            } catch (_: Exception) { }
+        }
+        return trimmed.lines().flatMap { parseText(it) }
+    }
+
+    private fun parseText(line: String): List<IpNode> {
+        val value = line.substringBefore(" //").trim()
+        val v4 = Regex("""^((?:\d{1,3}\.){3}\d{1,3}):(\d{1,5})(?:#(.*))?$""").matchEntire(value)
+        val v6 = Regex("""^\[([0-9a-fA-F:]+)]:(\d{1,5})(?:#(.*))?$""").matchEntire(value)
+        val match = v4 ?: v6 ?: return emptyList()
+        val host = match.groupValues[1]
+        val port = match.groupValues[2].toIntOrNull() ?: return emptyList()
+        if (port !in 1..65535) return emptyList()
+        if (v4 != null && host.split(".").any { (it.toIntOrNull() ?: -1) !in 0..255 }) return emptyList()
+        return listOf(IpNode(host, port, normalizeCountry(match.groupValues.getOrElse(3) { "" })))
+    }
+
+    private fun normalizeCountry(label: String): String {
+        val cleaned = label.trim().uppercase(Locale.ROOT)
+        val code = Regex("""(?:^|[^A-Z])([A-Z]{2})(?:$|[^A-Z])""")
+            .find(cleaned)?.groupValues?.get(1)
+        return code ?: when {
+            cleaned.contains("HONG KONG") || cleaned.contains("香港") -> "HK"
+            cleaned.contains("JAPAN") || cleaned.contains("日本") -> "JP"
+            cleaned.contains("UNITED STATES") || cleaned.contains("美国") -> "US"
+            cleaned.contains("SINGAPORE") || cleaned.contains("新加坡") -> "SG"
+            cleaned.contains("TAIWAN") || cleaned.contains("台湾") -> "TW"
+            else -> "UN"
+        }
+    }
+
+    private suspend fun testNodes(nodes: List<IpNode>): List<TestResult> {
+        val gate = Semaphore(24)
+        return nodes.map { node ->
+            async(Dispatchers.IO) {
+                gate.withPermit {
+                    val samples = mutableListOf<Long>()
+                    repeat(2) {
+                        val elapsed = tcpProbe(node)
+                        if (elapsed >= 0) samples += elapsed
+                    }
+                    if (samples.isEmpty()) return@withPermit null
+                    val tcp = samples.average().toLong()
+                    val jitter = if (samples.size > 1)
+                        max(0L, samples.maxOrNull()!! - samples.minOrNull()!!) else 0L
+                    val http = httpProbe(node)
+                    val speed = bandwidthProbe(node)
+                    TestResult(node, tcp, http, jitter, speed)
+                }
+            }
+        }.awaitAll().filterNotNull()
+    }
+
+    private fun tcpProbe(node: IpNode): Long {
+        return try {
+            val start = System.nanoTime()
+            Socket().use { it.connect(InetSocketAddress(node.host, node.port), 2500) }
+            (System.nanoTime() - start) / 1_000_000
+        } catch (_: Exception) { -1L }
+    }
+
+    private fun openProbeSocket(node: IpNode, host: String): Socket {
+        val raw = Socket()
+        raw.connect(InetSocketAddress(node.host, node.port), 3000)
+        raw.soTimeout = 3500
+        val tls = node.port !in setOf(80, 8080, 8880, 2052, 2082, 2086, 2095)
+        if (!tls) return raw
+        return try {
+            (SSLSocketFactory.getDefault() as SSLSocketFactory)
+                .createSocket(raw, host, node.port, true).also {
+                    (it as SSLSocket).startHandshake()
+                }
+        } catch (e: Exception) {
+            raw.close()
+            throw e
+        }
+    }
+
+    private fun httpProbe(node: IpNode): Long {
+        return try {
+            val start = System.nanoTime()
+            openProbeSocket(node, "cloudflare-ech.com").use { socket ->
+                val writer = BufferedOutputStream(socket.getOutputStream())
+                writer.write(("GET /cdn-cgi/trace HTTP/1.1\r\nHost: cloudflare-ech.com\r\n" +
+                    "User-Agent: CFNB-Android/1.0\r\nConnection: close\r\n\r\n").toByteArray())
+                writer.flush()
+                val status = BufferedInputStream(socket.getInputStream()).readLineAscii()
+                if (!status.contains("200")) return -1L
+            }
+            (System.nanoTime() - start) / 1_000_000
+        } catch (_: Exception) { -1L }
+    }
+
+    private fun bandwidthProbe(node: IpNode): Double {
+        return try {
+            val start = System.nanoTime()
+            var received = 0L
+            openProbeSocket(node, "speed.cloudflare.com").use { socket ->
+                val writer = BufferedOutputStream(socket.getOutputStream())
+                writer.write(("GET /__down?bytes=262144 HTTP/1.1\r\nHost: speed.cloudflare.com\r\n" +
+                    "User-Agent: CFNB-Android/1.0\r\nAccept: */*\r\nConnection: close\r\n\r\n").toByteArray())
+                writer.flush()
+                val input = BufferedInputStream(socket.getInputStream())
+                var line: String
+                do { line = input.readLineAscii() } while (line.isNotEmpty())
+                val buffer = ByteArray(8192)
+                val deadline = System.nanoTime() + 5_000_000_000L
+                while (received < 262144 && System.nanoTime() < deadline) {
+                    val count = input.read(buffer, 0, minOf(buffer.size.toLong(), 262144 - received).toInt())
+                    if (count <= 0) break
+                    received += count
+                }
+            }
+            val seconds = (System.nanoTime() - start) / 1_000_000_000.0
+            if (received == 0L || seconds <= 0) 0.0 else received * 8.0 / seconds / 1_000_000.0
+        } catch (_: Exception) { 0.0 }
+    }
+
+    private fun InputStream.readLineAscii(): String {
+        val bytes = ArrayList<Byte>()
+        while (bytes.size < 8192) {
+            val b = read()
+            if (b < 0 || b == 10) break
+            if (b != 13) bytes.add(b.toByte())
+        }
+        return bytes.toByteArray().toString(Charsets.US_ASCII)
+    }
+
+    private fun exportResults() {
+        if (lastExport.isBlank()) {
+            show("请先完成一次测速，再导出结果。")
+            return
+        }
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TITLE, "cfnb-optimized-ips.txt")
+        }
+        startActivityForResult(intent, 29)
+    }
+
+    @Deprecated("Deprecated in Android API")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == 29 && resultCode == RESULT_OK && data?.data != null) {
+            try {
+                contentResolver.openOutputStream(data.data!!)?.bufferedWriter()?.use {
+                    it.write(lastExport)
+                }
+                show("TXT 导出成功。")
+            } catch (e: Exception) {
+                show("导出失败：" + (e.message ?: "未知错误"))
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        scanJob?.cancel()
+        scope.coroutineContext[Job]?.cancel()
+        super.onDestroy()
+    }
+}
