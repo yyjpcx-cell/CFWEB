@@ -59,6 +59,7 @@ class MainActivity : Activity() {
     private lateinit var startButton: Button
     private lateinit var stopButton: Button
     private var lastExport = ""
+    private val APAC_COUNTRIES = setOf("AU", "BD", "BN", "KH", "CN", "HK", "IN", "ID", "JP", "KR", "LA", "MO", "MY", "MN", "NP", "NZ", "PK", "PH", "SG", "LK", "TW", "TH", "VN")
     private val defaultSources = listOf(
         "https://zip.cm.edu.kg/all.txt",
         "https://countrymerge.pages.dev/all.txt"
@@ -182,30 +183,28 @@ class MainActivity : Activity() {
             try {
                 val nodes = withContext(Dispatchers.IO) { loadNodes(input) }
                     .distinctBy { it.host + ":" + it.port }
-                    .let { list -> if (countries.isEmpty()) list else list.filter { it.country in countries } }
+                    .let { list -> if (countries.isEmpty()) list.filter { it.country in APAC_COUNTRIES } else list.filter { it.country in countries && it.country in APAC_COUNTRIES } }
                     .take(limit)
                 if (nodes.isEmpty()) {
                     show("没有解析到有效节点。请检查数据源或输入格式。")
                     return@launch
                 }
-                show("共获取 " + nodes.size + " 个节点，正在进行 TCP / HTTP / 带宽测试……")
-                if (nodes.isEmpty()) {
-                    show("筛选后没有节点。请检查国家代码，或清空国家筛选以测试全球节点。")
-                    return@launch
-                }
-                show("筛选后共 " + nodes.size + " 个节点，并发 " + concurrency + "，正在测试……")
-                val results = withContext(Dispatchers.IO) { testNodes(nodes, concurrency) }.sortedBy { score(it) }
-                lastExport = results.joinToString("\n") { it.node.key }
+                show("亚太地区候选 " + nodes.size + " 个；先测延迟，再对前 30 名进行 16 MiB 下载测速……")
+                val tested = withContext(Dispatchers.IO) { testNodes(nodes, concurrency) }
+                val results = tested.filter { it.tcpMs < 80 && it.httpMs in 1..79 && it.speedMbps >= 800.0 }
+                    .sortedBy { score(it) }.take(20)
+                lastExport = results.joinToString("\n") { String.format(Locale.US, "%s | TCP %d ms | HTTP %d ms | %.2f MB/s", it.node.key, it.tcpMs, it.httpMs, it.speedMbps / 8.0) }
                 val report = buildString {
-                    appendLine("测速完成：有效节点 " + results.size + "/" + nodes.size)
-                    appendLine("排序依据：TCP 延迟、HTTP 延迟、抖动和下载速度")
-                    appendLine("格式：IP:端口#国家代码")
+                    appendLine("亚太地区优选完成：符合条件 " + results.size + " 个（最多 20 个）")
+                    appendLine("硬性条件：TCP/HTTP 延迟均低于 80 ms；下载速度不低于 100 MB/s（800 Mbps）")
+                    appendLine("下载测速：每个候选节点最多下载 16 MiB；仅对延迟排序前 30 名测速")
+                    appendLine("提示：实际结果取决于当前手机网络；未达标节点不会导出。")
                     appendLine()
-                    results.take(100).forEachIndexed { index, r ->
+                    results.forEachIndexed { index, r ->
                         appendLine(String.format(
                             Locale.US,
-                            "%3d. %-42s TCP %4d ms | HTTP %4d ms | 抖动 %3d ms | %.2f Mbps",
-                            index + 1, r.node.key, r.tcpMs, r.httpMs, r.jitterMs, r.speedMbps
+                            "%2d. %-42s TCP %3d ms | HTTP %3d ms | 抖动 %3d ms | %.2f MB/s",
+                            index + 1, r.node.key, r.tcpMs, r.httpMs, r.jitterMs, r.speedMbps / 8.0
                         ))
                     }
                 }
@@ -293,21 +292,30 @@ class MainActivity : Activity() {
 
     private fun normalizeCountry(label: String): String {
         val cleaned = label.trim().uppercase(Locale.ROOT)
-        val code = Regex("""(?:^|[^A-Z])([A-Z]{2})(?:$|[^A-Z])""")
-            .find(cleaned)?.groupValues?.get(1)
-        return code ?: when {
+        if (cleaned.matches(Regex("[A-Z]{2}"))) return cleaned
+        return when {
             cleaned.contains("HONG KONG") || cleaned.contains("香港") -> "HK"
             cleaned.contains("JAPAN") || cleaned.contains("日本") -> "JP"
             cleaned.contains("UNITED STATES") || cleaned.contains("美国") -> "US"
             cleaned.contains("SINGAPORE") || cleaned.contains("新加坡") -> "SG"
             cleaned.contains("TAIWAN") || cleaned.contains("台湾") -> "TW"
+            cleaned.contains("SOUTH KOREA") || cleaned.contains("韩国") -> "KR"
+            cleaned.contains("AUSTRALIA") || cleaned.contains("澳大利亚") -> "AU"
+            cleaned.contains("NEW ZEALAND") || cleaned.contains("新西兰") -> "NZ"
+            cleaned.contains("MALAYSIA") || cleaned.contains("马来西亚") -> "MY"
+            cleaned.contains("THAILAND") || cleaned.contains("泰国") -> "TH"
+            cleaned.contains("INDONESIA") || cleaned.contains("印度尼西亚") -> "ID"
+            cleaned.contains("PHILIPPINES") || cleaned.contains("菲律宾") -> "PH"
+            cleaned.contains("VIETNAM") || cleaned.contains("越南") -> "VN"
+            cleaned.contains("INDIA") || cleaned.contains("印度") -> "IN"
+            cleaned.contains("CHINA") || cleaned.contains("中国") -> "CN"
             else -> "UN"
         }
     }
 
     private suspend fun testNodes(nodes: List<IpNode>, concurrency: Int): List<TestResult> = coroutineScope {
         val gate = Semaphore(concurrency.coerceIn(1, 48))
-        nodes.map { node ->
+        val latencyResults = nodes.map { node ->
             async(Dispatchers.IO) {
                 gate.withPermit {
                     val samples = mutableListOf<Long>()
@@ -317,14 +325,16 @@ class MainActivity : Activity() {
                     }
                     if (samples.isEmpty()) return@withPermit null
                     val tcp = samples.average().toLong()
-                    val jitter = if (samples.size > 1)
-                        max(0L, samples.maxOrNull()!! - samples.minOrNull()!!) else 0L
+                    val jitter = if (samples.size > 1) max(0L, samples.maxOrNull()!! - samples.minOrNull()!!) else 0L
                     val http = httpProbe(node)
-                    val speed = bandwidthProbe(node)
-                    TestResult(node, tcp, http, jitter, speed)
+                    if (http < 0) null else TestResult(node, tcp, http, jitter, 0.0)
                 }
             }
-        }.awaitAll().filterNotNull()
+        }.awaitAll().filterNotNull().sortedWith(compareBy<TestResult> { it.tcpMs }.thenBy { it.httpMs })
+        val speedCandidates = latencyResults.take(30)
+        speedCandidates.map { result ->
+            async(Dispatchers.IO) { gate.withPermit { result.copy(speedMbps = bandwidthProbe(result.node)) } }
+        }.awaitAll()
     }
 
     private fun tcpProbe(node: IpNode): Long {
@@ -379,7 +389,7 @@ class MainActivity : Activity() {
             var received = 0L
             openProbeSocket(node, "speed.cloudflare.com").use { socket ->
                 val writer = BufferedOutputStream(socket.getOutputStream())
-                writer.write(("GET /__down?bytes=262144 HTTP/1.1\r\nHost: speed.cloudflare.com\r\n" +
+                writer.write(("GET /__down?bytes=16777216 HTTP/1.1\r\nHost: speed.cloudflare.com\r\n" +
                     "User-Agent: CFNB-Android/1.0\r\nAccept: */*\r\nConnection: close\r\n\r\n").toByteArray())
                 writer.flush()
                 val input = BufferedInputStream(socket.getInputStream())
@@ -388,9 +398,9 @@ class MainActivity : Activity() {
                 var line = input.readLineAscii()
                 while (line.isNotEmpty()) line = input.readLineAscii()
                 val buffer = ByteArray(8192)
-                val deadline = System.nanoTime() + 5_000_000_000L
-                while (received < 262144 && System.nanoTime() < deadline) {
-                    val count = input.read(buffer, 0, minOf(buffer.size.toLong(), 262144 - received).toInt())
+                val deadline = System.nanoTime() + 15_000_000_000L
+                while (received < 16777216 && System.nanoTime() < deadline) {
+                    val count = input.read(buffer, 0, minOf(buffer.size.toLong(), 16777216 - received).toInt())
                     if (count <= 0) break
                     received += count
                 }
