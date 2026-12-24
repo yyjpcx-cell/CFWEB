@@ -1,0 +1,52 @@
+name: CFNB Android Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["cfnb-v*"]
+  pull_request:
+    paths:
+      - "cfnb-android/**"
+      - ".github/workflows/cfnb-android.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cfnb-android-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+      - name: Build debug APK
+        run: gradle -p cfnb-android assembleDebug --no-daemon
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CFNB-Android-debug
+          path: cfnb-android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/cfnb-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: CFNB Android ${{ github.ref_name }}
+          files: cfnb-android/app/build/outputs/apk/debug/app-debug.apk
+          generate_release_notes: true
