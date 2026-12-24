@@ -9,6 +9,9 @@ Kotlin 原生 Android 版 Cloudflare IP 优选器，最低支持 Android 10（AP
 - TCP 连通性与延迟测试
 - Cloudflare Trace HTTP(S) 响应测试
 - 下载测速、抖动计算和综合排序
+- 国家代码筛选（留空测试全球节点，例如 HK、JP、US）
+- 候选节点数量与并发数可调，并自动保存设置
+- 严格检查 Cloudflare Trace / 下载测速 HTTP 状态
 - 历史结果保存及 TXT 导出
 - 本地执行，不需要自建后端
 
