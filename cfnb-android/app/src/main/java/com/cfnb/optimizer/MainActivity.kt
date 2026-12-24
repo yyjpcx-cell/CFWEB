@@ -103,7 +103,7 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ))
         countryInput = EditText(this).apply {
-            hint = "国家筛选：留空=全球，例如 HK,JP,US,SG"
+            hint = "亚太国家筛选：留空=全部亚太，例如 HK,JP,TW,SG,KR"
             setSingleLine(true)
             textSize = 13f
             setText(getSharedPreferences("cfnb", MODE_PRIVATE).getString("countries", "") ?: "")
@@ -186,7 +186,7 @@ class MainActivity : Activity() {
                     .let { list -> if (countries.isEmpty()) list.filter { it.country in APAC_COUNTRIES } else list.filter { it.country in countries && it.country in APAC_COUNTRIES } }
                     .take(limit)
                 if (nodes.isEmpty()) {
-                    show("没有解析到有效节点。请检查数据源或输入格式。")
+                    show("没有找到带有效亚太地区代码的节点。请检查数据源是否含 #HK/#JP 等国家代码。")
                     return@launch
                 }
                 show("亚太地区候选 " + nodes.size + " 个；先测延迟，再对前 30 名进行 16 MiB 下载测速……")
