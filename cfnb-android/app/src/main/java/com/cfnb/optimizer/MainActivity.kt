@@ -19,6 +19,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -267,9 +268,9 @@ class MainActivity : Activity() {
         }
     }
 
-    private suspend fun testNodes(nodes: List<IpNode>): List<TestResult> {
+    private suspend fun testNodes(nodes: List<IpNode>): List<TestResult> = coroutineScope {
         val gate = Semaphore(24)
-        return nodes.map { node ->
+        nodes.map { node ->
             async(Dispatchers.IO) {
                 gate.withPermit {
                     val samples = mutableListOf<Long>()
