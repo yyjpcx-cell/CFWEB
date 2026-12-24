@@ -362,7 +362,7 @@ class MainActivity : Activity() {
                 writer.flush()
                 val input = BufferedInputStream(socket.getInputStream())
                 val status = input.readLineAscii()
-                if (!Regex("""^HTTP/\\d(?:\\.\\d)? 200(?: |$)""").containsMatchIn(status)) return -1L
+                if (status.split(" ").getOrNull(1) != "200") return -1L
                 var line = input.readLineAscii()
                 while (line.isNotEmpty()) line = input.readLineAscii()
                 val body = ByteArray(8192)
@@ -384,7 +384,7 @@ class MainActivity : Activity() {
                 writer.flush()
                 val input = BufferedInputStream(socket.getInputStream())
                 val status = input.readLineAscii()
-                if (!Regex("""^HTTP/\\d(?:\\.\\d)? 200(?: |$)""").containsMatchIn(status)) return 0.0
+                if (status.split(" ").getOrNull(1) != "200") return 0.0
                 var line = input.readLineAscii()
                 while (line.isNotEmpty()) line = input.readLineAscii()
                 val buffer = ByteArray(8192)
